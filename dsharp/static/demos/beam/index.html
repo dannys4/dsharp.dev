@@ -130,16 +130,109 @@
     force u(t) at the tip, output = displacement at every node. Both models get exactly the same u(t).</p>
 </main>
 
-<script src="/demos/beam/data.js"></script>
+<script src="data.js"></script>
 <script>
 "use strict";
 const D = window.BEAM_DATA;
 const N = D.N, n = D.n, DT = D.dt;
 const F = a => Float64Array.from(a);
-const full = { Ad: F(D.full.Ad), Bd: F(D.full.Bd), C: F(D.full.C) };
-const reduced = D.reduced.map(m => ({ Ad: F(m.Ad), Bd: F(m.Bd) }));
-const RMAX = reduced.length;
-const Cb = F(D.Cb), Ti = F(D.Ti), hsv = D.hsv, hsvAll = D.hsv_all;
+const hsv = D.hsv, hsvAll = D.hsv_all;
+const RMAX = hsv.length;
+const Ab = F(D.Ab), Bb = F(D.Bb), Cb = F(D.Cb), Ti = F(D.Ti);
+
+// ------------------------------------------------------------ discretization
+// Exact zero-order hold: expm([[A, B], [0, 0]] * dt) = [[Ad, Bd], [0, 1]].
+// expm by scaling and squaring with a (6,6) Pade approximant.
+function matmul(X, Y, m) {
+  const Z = new Float64Array(m * m);
+  for (let i = 0; i < m; i++)
+    for (let k = 0; k < m; k++) {
+      const x = X[i * m + k];
+      if (x === 0) continue;
+      for (let j = 0; j < m; j++) Z[i * m + j] += x * Y[k * m + j];
+    }
+  return Z;
+}
+function solve(P, Q, m) {            // returns P^{-1} Q (LU with partial pivoting)
+  P = P.slice(); Q = Q.slice();
+  for (let c = 0; c < m; c++) {
+    let p = c;
+    for (let i = c + 1; i < m; i++) if (Math.abs(P[i * m + c]) > Math.abs(P[p * m + c])) p = i;
+    if (p !== c) for (let j = 0; j < m; j++) {
+      [P[c * m + j], P[p * m + j]] = [P[p * m + j], P[c * m + j]];
+      [Q[c * m + j], Q[p * m + j]] = [Q[p * m + j], Q[c * m + j]];
+    }
+    for (let i = c + 1; i < m; i++) {
+      const f = P[i * m + c] / P[c * m + c];
+      if (f === 0) continue;
+      for (let j = c; j < m; j++) P[i * m + j] -= f * P[c * m + j];
+      for (let j = 0; j < m; j++) Q[i * m + j] -= f * Q[c * m + j];
+    }
+  }
+  for (let c = m - 1; c >= 0; c--)
+    for (let j = 0; j < m; j++) {
+      let s = Q[c * m + j];
+      for (let k = c + 1; k < m; k++) s -= P[c * m + k] * Q[k * m + j];
+      Q[c * m + j] = s / P[c * m + c];
+    }
+  return Q;
+}
+function expm(M, m) {
+  let norm = 0;                      // infinity norm
+  for (let i = 0; i < m; i++) { let s = 0; for (let j = 0; j < m; j++) s += Math.abs(M[i * m + j]); norm = Math.max(norm, s); }
+  const s = Math.max(0, Math.ceil(Math.log2(norm / 0.5)));
+  const A = M.map(v => v / 2 ** s);
+  const c = [1, 1 / 2, 5 / 44, 1 / 66, 1 / 792, 1 / 15840, 1 / 665280];   // Pade(6,6)
+  let Ak = new Float64Array(m * m); for (let i = 0; i < m; i++) Ak[i * m + i] = 1;
+  const Nn = new Float64Array(m * m), Dd = new Float64Array(m * m);
+  for (let k = 0; k <= 6; k++) {
+    if (k > 0) Ak = matmul(Ak, A, m);
+    const sg = k % 2 ? -1 : 1;
+    for (let i = 0; i < m * m; i++) { Nn[i] += c[k] * Ak[i]; Dd[i] += sg * c[k] * Ak[i]; }
+  }
+  let E = solve(Dd, Nn, m);
+  for (let k = 0; k < s; k++) E = matmul(E, E, m);
+  return E;
+}
+// A (m x m, row-major), B (length m) -> { Ad, Bd }
+function discretize(A, B, m, dt) {
+  const k = m + 1, M = new Float64Array(k * k);
+  for (let i = 0; i < m; i++) {
+    for (let j = 0; j < m; j++) M[i * k + j] = A[i * m + j] * dt;
+    M[i * k + m] = B[i] * dt;
+  }
+  const E = expm(M, k), Ad = new Float64Array(m * m), Bd = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    for (let j = 0; j < m; j++) Ad[i * m + j] = E[i * k + j];
+    Bd[i] = E[i * k + m];
+  }
+  return { Ad, Bd };
+}
+
+// Full model in scaled modal coordinates z = [Omega q; q_dot]  (see build_model.py)
+const full = (() => {
+  const om = D.full.om, b = D.full.b, A = new Float64Array(n * n), B = new Float64Array(n);
+  for (let k = 0; k < N; k++) {
+    A[k * n + N + k] = om[k];
+    A[(N + k) * n + k] = -om[k];
+    A[(N + k) * n + N + k] = -2 * D.zeta * om[k];
+    B[N + k] = b[k];
+  }
+  const C = new Float64Array(N * n), Cm = D.full.C;
+  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) C[i * n + j] = Cm[i * N + j];
+  return { ...discretize(A, B, n, DT), C };
+})();
+
+// Reduced models: leading r x r block of the balanced realization, discretized on demand
+const reducedCache = new Map();
+function reducedModel(r) {
+  if (!reducedCache.has(r)) {
+    const A = new Float64Array(r * r);
+    for (let i = 0; i < r; i++) for (let j = 0; j < r; j++) A[i * r + j] = Ab[i * RMAX + j];
+    reducedCache.set(r, discretize(A, Bb.subarray(0, r), r, DT));
+  }
+  return reducedCache.get(r);
+}
 const hsvSum = hsv.reduce((a, b) => a + b, 0);
 const cumFrac = []; { let s = 0; for (const h of hsv) { s += h; cumFrac.push(s / hsvSum); } }
 
@@ -349,7 +442,8 @@ function frame(t) {
   while (acc >= DT) {
     acc -= DT;
     xFull = step(full.Ad, full.Bd, xFull, u);
-    xRed = step(reduced[r - 1].Ad, reduced[r - 1].Bd, xRed, u);
+    const red = reducedModel(r);
+    xRed = step(red.Ad, red.Bd, xRed, u);
     hist.full[hist.head] = shape(full.C, n, xFull)[N];
     hist.red[hist.head] = shape(Cb, RMAX, xRed)[N];
     hist.u[hist.head] = u;
