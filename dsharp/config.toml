@@ -23,6 +23,7 @@ hermit_menu = [
     { link = "/about", name = "About" },
     { link = "/cv", name = "CV" },
     { link = "/posts", name = "Posts" },
+    { link = "/demos", name = "Demos" },
     { link = "/research", name = "Research" },
     { link = "/assets/research_notes/thesis/thesis-progress.html", name = "Notes" }
 ]
